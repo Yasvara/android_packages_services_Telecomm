@@ -46,6 +46,9 @@ public class BlockCheckerFilter extends CallFilter {
     private final BlockCheckerAdapter mBlockCheckerAdapter;
     private final String TAG = "BlockCheckerFilter";
     private boolean mContactExists;
+    // Contacts are credential-encrypted: before first unlock, or when the lookup gives no
+    // answer, a saved contact is indistinguishable from a stranger. Never block on that.
+    private boolean mContactUnknown;
     private HandlerThread mHandlerThread;
     private Handler mHandler;
     private FeatureFlags mFeatureFlags;
@@ -143,12 +146,19 @@ public class BlockCheckerFilter extends CallFilter {
         if (BlockedNumbersUtil.isEnhancedCallBlockingEnabledByPlatform(userContext)) {
             int presentation = mCall.getHandlePresentation();
             extras.putInt(Constants.EXTRA_CALL_PRESENTATION, presentation);
-            if (presentation == TelecomManager.PRESENTATION_ALLOWED) {
+            UserManager um = userContext.getSystemService(UserManager.class);
+            if (presentation == TelecomManager.PRESENTATION_ALLOWED
+                    && (um == null || !um.isUserUnlocked(userContext.getUser()))) {
+                mContactUnknown = true;
+                getBlockStatus(resultFuture, userContext);
+            } else if (presentation == TelecomManager.PRESENTATION_ALLOWED) {
                 mCallerInfoLookupHelper.startLookup(mCall.getHandle(),
                         new CallerInfoLookupHelper.OnQueryCompleteListener() {
                             @Override
                             public void onCallerInfoQueryComplete(Uri handle, CallerInfo info) {
-                                if (info != null && info.contactExists) {
+                                if (info == null) {
+                                    mContactUnknown = true;
+                                } else if (info.contactExists) {
                                     mContactExists = true;
                                 }
                                 getBlockStatus(resultFuture, userContext);
@@ -182,7 +192,7 @@ public class BlockCheckerFilter extends CallFilter {
         }
 
         if (presentation == TelecomManager.PRESENTATION_ALLOWED) {
-            isNumberInContacts = mContactExists;
+            isNumberInContacts = mContactExists || mContactUnknown;
         } else {
             isNumberInContacts = false;
         }
@@ -225,7 +235,8 @@ public class BlockCheckerFilter extends CallFilter {
                     .build();
         }
         Log.addEvent(mCall, LogUtils.Events.BLOCK_CHECK_FINISHED,
-                blockStatusToString(blockStatus) + " " + result);
+                blockStatusToString(blockStatus) + (mContactUnknown ? " contact_unknown" : "")
+                        + " " + result);
         resultFuture.complete(result);
         mHandlerThread.quitSafely();
         return blockStatus;
