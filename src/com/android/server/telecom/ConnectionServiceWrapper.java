@@ -34,6 +34,7 @@ import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
+import android.os.Process;
 import android.os.RemoteException;
 import android.os.ResultReceiver;
 import android.os.UserHandle;
@@ -49,9 +50,6 @@ import android.telecom.Logging.Session;
 import android.telecom.Logging.Runnable;
 import android.telecom.ParcelableConference;
 import android.telecom.ParcelableConnection;
-// QTI_BEGIN: 2019-01-09: Telephony: Unable to add exsiting connection with emergency only account
-import android.telecom.PhoneAccount;
-// QTI_END: 2019-01-09: Telephony: Unable to add exsiting connection with emergency only account
 import android.telecom.PhoneAccountHandle;
 import android.telecom.QueryLocationException;
 import android.telecom.StatusHints;
@@ -70,6 +68,7 @@ import com.android.internal.telecom.IVideoProvider;
 import com.android.internal.telecom.RemoteServiceCallback;
 import com.android.internal.util.Preconditions;
 import com.android.server.telecom.flags.FeatureFlags;
+import com.android.server.telecom.metrics.CallSessionMetrics;
 import com.android.server.telecom.util.TelecomBundleUtils;
 
 import java.util.ArrayList;
@@ -262,27 +261,18 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
             }
         }
 
-// QTI_BEGIN: 2018-03-22: Telephony: Telecom: Add support for call timer reset on CDMA MO call
         @Override
-// QTI_END: 2018-03-22: Telephony: Telecom: Add support for call timer reset on CDMA MO call
         public void resetConnectionTime(String callId, Session.Info sessionInfo) {
             Log.startSession(sessionInfo, "CSW.rCCT", mPackageAbbreviation);
-// QTI_BEGIN: 2018-03-22: Telephony: Telecom: Add support for call timer reset on CDMA MO call
             long token = Binder.clearCallingIdentity();
             try {
                 synchronized (mLock) {
-// QTI_END: 2018-03-22: Telephony: Telecom: Add support for call timer reset on CDMA MO call
                     logIncoming("resetConnectionTime %s", callId);
-// QTI_BEGIN: 2018-03-22: Telephony: Telecom: Add support for call timer reset on CDMA MO call
                     Call call = mCallIdMapper.getCall(callId);
                     if (call != null) {
-// QTI_END: 2018-03-22: Telephony: Telecom: Add support for call timer reset on CDMA MO call
                         mCallsManager.resetConnectionTime(call);
-// QTI_BEGIN: 2018-03-22: Telephony: Telecom: Add support for call timer reset on CDMA MO call
                     } else {
-// QTI_END: 2018-03-22: Telephony: Telecom: Add support for call timer reset on CDMA MO call
                         // Log.w(this, "resetConnectionTime, unknown call id: %s", msg.obj);
-// QTI_BEGIN: 2018-03-22: Telephony: Telecom: Add support for call timer reset on CDMA MO call
                     }
                 }
             } finally {
@@ -291,7 +281,6 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
             }
         }
 
-// QTI_END: 2018-03-22: Telephony: Telecom: Add support for call timer reset on CDMA MO call
         @Override
         public void setVideoProvider(String callId, IVideoProvider videoProvider,
                 Session.Info sessionInfo) {
@@ -544,7 +533,13 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                     logIncoming("setConnectionProperties %s %d", callId, connectionProperties);
                     Call call = mCallIdMapper.getCall(callId);
                     if (call != null) {
-                        call.setConnectionProperties(connectionProperties);
+                        int properties = connectionProperties;
+                        // For self-managed connections, we should not set the
+                        // PROPERTY_IS_TETHERED_CALL property.
+                        if (call.isSelfManaged()) {
+                            properties &= ~Connection.PROPERTY_IS_TETHERED_CALL;
+                        }
+                        call.setConnectionProperties(properties);
                     }
                 }
             } catch (Throwable t) {
@@ -625,7 +620,12 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
             Log.startSession(sessionInfo, LogUtils.Sessions.CSW_ADD_CONFERENCE_CALL,
                     mPackageAbbreviation);
 
+            int callingUid = Binder.getCallingUid();
             UserHandle callingUserHandle = Binder.getCallingUserHandle();
+            boolean hasCrossUserAccess = mContext.checkCallingOrSelfPermission(
+                    android.Manifest.permission.INTERACT_ACROSS_USERS)
+                    == PackageManager.PERMISSION_GRANTED;
+
             // Check status hints image for cross user access
             if (parcelableConference.getStatusHints() != null) {
                 Icon icon = parcelableConference.getStatusHints().getIcon();
@@ -710,6 +710,15 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                         // and the originating ConnectionService has already added it.  Instead of
                         // making a new Telecom call, we will simply add it to the ID mapper here,
                         // and replace the ConnectionService on the call.
+
+                        PhoneAccountHandle handleToCheck = verifyCallerEligibleToManageConference(
+                                alreadyAddedConnection, callingUid);
+                        if (!isCallerEligibleToManagePhoneAccount(handleToCheck, callingUserHandle,
+                                callingUid, hasCrossUserAccess)) {
+                            Log.w(this, "addConferenceCall: caller not eligible.");
+                            return;
+                        }
+
                         mCallIdMapper.addCall(alreadyAddedConnection, callId);
                         alreadyAddedConnection.replaceConnectionService(
                                 ConnectionServiceWrapper.this);
@@ -733,22 +742,8 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                         }
                     }
 
-                    // If this is an RTT conference, explicitly call startRtt() to push the
-                    // new conference RTT pipes down to the connection service.
-                    // When addConferenceCall() is used (IMS conference path),
-                    // setConnectionProperties() fires with PROPERTY_IS_RTT *before*
-                    // mConnectionService is set on the Call object, so the startRtt() call inside
-                    // setConnectionProperties() is silently skipped (mConnectionService==null).
-                    // handleCreateConferenceSuccess() is never called for this path either.
-                    // We must explicitly call startRtt() here, after mConnectionService is set.
-                    if (conferenceCall.isRttCall()) {
-                        Log.i(this, "addConferenceCall: RTT conference detected, starting RTT"
-                                + " for callId=%s", callId);
-                        conferenceCall.createRttStreams();
-                        startRtt(conferenceCall,
-                                conferenceCall.getInCallToCsRttPipeForCs(),
-                                conferenceCall.getCsToInCallRttPipeForCs());
-                    }
+                    syncTelemetryIdWithExtras(conferenceCall,
+                            conferenceCall != null ? conferenceCall.getExtras() : null);
                 }
             } catch (Throwable t) {
                 Log.e(ConnectionServiceWrapper.this, t, "");
@@ -767,7 +762,12 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
 
             Log.i(this, "addConferenceCallFromConnection: callId = " + callId);
 
+            int callingUid = Binder.getCallingUid();
             UserHandle callingUserHandle = Binder.getCallingUserHandle();
+            boolean hasCrossUserAccess = mContext.checkCallingOrSelfPermission(
+                    android.Manifest.permission.INTERACT_ACROSS_USERS)
+                    == PackageManager.PERMISSION_GRANTED;
+
             // Check status hints image for cross user access
             if (parcelableConference.getStatusHints() != null) {
                 Icon icon = parcelableConference.getStatusHints().getIcon();
@@ -807,6 +807,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                                 + "in telecom. Call ID = " + callId);
                         return;
                     }
+
                     logIncoming("addConferenceCallFromConnection %s %s [%s]", callId,
                             parcelableConference, parcelableConference.getConnectionIds());
 
@@ -826,6 +827,12 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                         return;
                     }
 
+                    PhoneAccountHandle phAcc = parcelableConference.getPhoneAccount();
+                    if (!isCallerEligibleToManagePhoneAccount(phAcc, callingUserHandle,
+                            callingUid, hasCrossUserAccess)) {
+                        Log.w(this, "addConferenceCallFromConnection: caller not eligible.");
+                        return;
+                    }
                     Bundle connectionExtras = parcelableConference.getExtras();
 
                     String connectIdToCheck = null;
@@ -849,6 +856,15 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                         // and the originating ConnectionService has already added it.  Instead of
                         // making a new Telecom call, we will simply add it to the ID mapper here,
                         // and replace the ConnectionService on the call.
+
+                        PhoneAccountHandle handleToCheck = verifyCallerEligibleToManageConference(
+                                alreadyAddedConnection, callingUid);
+                        if (!isCallerEligibleToManagePhoneAccount(handleToCheck, callingUserHandle,
+                                callingUid, hasCrossUserAccess)) {
+                            Log.w(this, "addConferenceCallFromConnection: caller not eligible.");
+                            return;
+                        }
+
                         mCallIdMapper.addCall(alreadyAddedConnection, callId);
                         alreadyAddedConnection.replaceConnectionService(
                                 ConnectionServiceWrapper.this);
@@ -875,7 +891,12 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                                 parcelableConference.getDisconnectCause());
                         existingTelecomCall.setRingbackRequested(
                                 parcelableConference.isRingbackRequested());
+                        existingTelecomCall.putConnectionServiceExtras(
+                                parcelableConference.getExtras());
                     }
+
+                    syncTelemetryIdWithExtras(existingTelecomCall,
+                            existingTelecomCall != null ? existingTelecomCall.getExtras() : null);
                 }
             } catch (Throwable t) {
                 Log.e(ConnectionServiceWrapper.this, t, "");
@@ -938,20 +959,25 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
         public void queryRemoteConnectionServices(RemoteServiceCallback callback,
                 String callingPackage, Session.Info sessionInfo) {
             final UserHandle callingUserHandle = Binder.getCallingUserHandle();
+            final int callingUid = Binder.getCallingUid();
             Log.startSession(sessionInfo, "CSW.qRCS", mPackageAbbreviation);
-            long token = Binder.clearCallingIdentity();
             try {
-                synchronized (mLock) {
-                    logIncoming("queryRemoteConnectionServices callingPackage=" + callingPackage);
-                    ConnectionServiceWrapper.this
-                            .queryRemoteConnectionServices(callingUserHandle, callingPackage,
-                                    callback);
+                mAppOpsManager.checkPackage(callingUid, callingPackage);
+                long token = Binder.clearCallingIdentity();
+                try {
+                    synchronized (mLock) {
+                        logIncoming("queryRemoteConnectionServices callingPackage="
+                                + callingPackage);
+                        ConnectionServiceWrapper.this.queryRemoteConnectionServices(
+                                callingUserHandle, callingPackage, callback);
+                    }
+                } finally {
+                    Binder.restoreCallingIdentity(token);
                 }
             } catch (Throwable t) {
                 Log.e(ConnectionServiceWrapper.this, t, "");
                 throw t;
             } finally {
-                Binder.restoreCallingIdentity(token);
                 Log.endSession();
             }
         }
@@ -1194,52 +1220,26 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
         public void addExistingConnection(String callId, ParcelableConnection connection,
                 Session.Info sessionInfo) {
             Log.startSession(sessionInfo, "CSW.aEC", mPackageAbbreviation);
-            UserHandle userHandle = Binder.getCallingUserHandle();
-            // Check that the Calling Package matches PhoneAccountHandle's Component Package
-            PhoneAccountHandle callingPhoneAccountHandle = connection.getPhoneAccount();
-            if (callingPhoneAccountHandle != null) {
-                mAppOpsManager.checkPackage(Binder.getCallingUid(),
-                        callingPhoneAccountHandle.getComponentName().getPackageName());
-            }
 
+            int callingUid = Binder.getCallingUid();
+            UserHandle userHandle = Binder.getCallingUserHandle();
             boolean hasCrossUserAccess = mContext.checkCallingOrSelfPermission(
                     android.Manifest.permission.INTERACT_ACROSS_USERS)
                     == PackageManager.PERMISSION_GRANTED;
+
+            // Check that the Calling Package matches PhoneAccountHandle's Component Package
+            PhoneAccountHandle callingPhoneAccountHandle = connection.getPhoneAccount();
+            if (callingPhoneAccountHandle != null
+                    && callingPhoneAccountHandle.getComponentName() != null) {
+                mAppOpsManager.checkPackage(callingUid,
+                        callingPhoneAccountHandle.getComponentName().getPackageName());
+            }
+
             long token = Binder.clearCallingIdentity();
             try {
                 synchronized (mLock) {
-                    // Make sure that the PhoneAccount associated with the incoming
-                    // ParcelableConnection is in fact registered to Telecom and is being called
-                    // from the correct user.
-                    List<PhoneAccountHandle> accountHandles =
-                    // Include CAPABILITY_EMERGENCY_CALLS_ONLY in this list in case we are adding
-                    // an emergency call.
-                            mPhoneAccountRegistrar.getCallCapablePhoneAccounts(null /*uriScheme*/,
-                            false /*includeDisabledAccounts*/, userHandle, 0 /*capabilities*/,
-                            0 /*excludedCapabilities*/, hasCrossUserAccess);
-                    PhoneAccountHandle phoneAccountHandle = null;
-                    for (PhoneAccountHandle accountHandle : accountHandles) {
-                        if(accountHandle.equals(callingPhoneAccountHandle)) {
-                            phoneAccountHandle = accountHandle;
-                        }
-                    }
-                    // Allow the Sim call manager account as well, even if its disabled.
-                    if (phoneAccountHandle == null && callingPhoneAccountHandle != null) {
-                        // Search all SIM PhoneAccounts to see if there is a SIM call manager
-                        // associated with any of them and verify that the calling handle matches.
-                        for (PhoneAccountHandle handle :
-                                mPhoneAccountRegistrar.getSimPhoneAccounts(userHandle)) {
-                            int subId = mPhoneAccountRegistrar.getSubscriptionIdForPhoneAccount(
-                                    handle);
-                            PhoneAccountHandle connectionMgrHandle =
-                                    mPhoneAccountRegistrar.getSimCallManager(subId, userHandle);
-                            if (callingPhoneAccountHandle.equals(connectionMgrHandle)) {
-                                phoneAccountHandle = connectionMgrHandle;
-                                break;
-                            }
-                        }
-                    }
-                    if (phoneAccountHandle != null) {
+                    if (isCallerEligibleToManagePhoneAccount(callingPhoneAccountHandle,
+                            userHandle, callingUid, hasCrossUserAccess)) {
                         logIncoming("addExistingConnection %s %s", callId, connection);
 
                         Bundle connectionExtras = connection.getExtras();
@@ -1302,6 +1302,14 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
 
                         if (alreadyAddedConnection != null
                                 && mCallIdMapper.getCall(callId) == null) {
+                            PhoneAccountHandle handleToCheck =
+                                    verifyCallerEligibleToManageConference(alreadyAddedConnection,
+                                            callingUid);
+                            if (!isCallerEligibleToManagePhoneAccount(handleToCheck, userHandle,
+                                    callingUid, hasCrossUserAccess)) {
+                                Log.w(this, "addExistingConnection: caller not eligible.");
+                                return;
+                            }
                             if (!Objects.equals(connection.getHandle(),
                                     alreadyAddedConnection.getHandle())) {
                                 alreadyAddedConnection.setHandle(connection.getHandle());
@@ -1337,6 +1345,8 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                                 .createCallForExistingConnection(callId, connection);
                         mCallIdMapper.addCall(existingCall, callId);
                         existingCall.setConnectionService(ConnectionServiceWrapper.this);
+                        syncTelemetryIdWithExtras(existingCall,
+                                existingCall != null ? existingCall.getExtras() : null);
                     } else {
                         Log.e(this, new RemoteException("The PhoneAccount being used is not " +
                                 "currently registered with Telecom."), "Unable to " +
@@ -1431,11 +1441,23 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
         @Override
         public void onPhoneAccountChanged(String callId, PhoneAccountHandle pHandle,
                 Session.Info sessionInfo) throws RemoteException {
+            int callingUid = Binder.getCallingUid();
+            UserHandle callingUserHandle = Binder.getCallingUserHandle();
+            boolean hasCrossUserAccess = mContext.checkCallingOrSelfPermission(
+                    android.Manifest.permission.INTERACT_ACROSS_USERS)
+                    == PackageManager.PERMISSION_GRANTED;
             // Check that the Calling Package matches PhoneAccountHandle's Component Package
-            if (pHandle != null) {
-                mAppOpsManager.checkPackage(Binder.getCallingUid(),
+            if (pHandle != null && pHandle.getComponentName() != null) {
+                mAppOpsManager.checkPackage(callingUid,
                         pHandle.getComponentName().getPackageName());
             }
+
+            if (!isCallerEligibleToManagePhoneAccount(pHandle, callingUserHandle,
+                    callingUid, hasCrossUserAccess)) {
+                Log.w(this, "onPhoneAccountChanged: caller not eligible.");
+                return;
+            }
+
             Log.startSession(sessionInfo, "CSW.oPAC", mPackageAbbreviation);
             long token = Binder.clearCallingIdentity();
             try {
@@ -1831,9 +1853,18 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
      */
     public void createConference(final Call call, final CreateConnectionResponse response) {
         Log.d(this, "createConference(%s) via %s.", call, getComponentName());
+        if (call != null && call.getCallSessionMetrics() != null) {
+            call.getCallSessionMetrics().setLastAppConnectionEvent(
+                    CallSessionMetrics.APP_CONNECTION_EVENT_BIND_CONNECTION_SERVICE);
+        }
         BindCallback callback = new BindCallback() {
             @Override
             public void onSuccess() {
+                if (call != null && call.getCallSessionMetrics() != null) {
+                    call.getCallSessionMetrics().setLastAppConnectionEvent(
+                            CallSessionMetrics
+                                    .APP_CONNECTION_EVENT_NOTIFY_CONNECTION_SERVICE_BOUND);
+                }
                 String callId = mCallIdMapper.getCallId(call);
                 mPendingResponses.put(callId, response);
 
@@ -1861,6 +1892,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                         .setRttPipeToInCall(call.getCsToInCallRttPipeForCs())
                         .setParticipants(call.getParticipants())
                         .setIsAdhocConferenceCall(call.isAdhocConferenceCall())
+                        .setTelemetryId(call.getTelemetryId())
                         .build();
                 Runnable r = new Runnable("CSW.cC", mLock) {
                     @Override
@@ -1901,34 +1933,19 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                         NULL_SCHEDULED_EXECUTOR_ERROR_UUID,
                         NULL_SCHEDULED_EXECUTOR_ERROR_MSG);
                 }
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-                if (mServiceInterface != null) {
-                    try {
-                        mServiceInterface.createConference(
-                                call.getConnectionManagerPhoneAccount(),
-                                callId,
-                                connectionRequest,
-                                call.shouldAttachToExistingConnection(),
-                                call.isUnknown(),
-                                Log.getExternalSession(TELECOM_ABBREVIATION));
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-                    } catch (RemoteException e) {
-                        Log.e(this, e, "Failure to createConference -- %s", getComponentName());
-                        mPendingResponses.remove(callId).handleCreateConferenceFailure(
-                                new DisconnectCause(DisconnectCause.ERROR, e.toString()));
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-                        maybeRemoveCleanupFuture(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-                    }
-                } else {
-                    Log.w(this,"Failure to createConference -- %s", getComponentName());
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+                try {
+                    mServiceInterface.createConference(
+                            call.getConnectionManagerPhoneAccount(),
+                            callId,
+                            connectionRequest,
+                            call.shouldAttachToExistingConnection(),
+                            call.isUnknown(),
+                            Log.getExternalSession(TELECOM_ABBREVIATION));
+                } catch (RemoteException e) {
+                    Log.e(this, e, "Failure to createConference -- %s", getComponentName());
+                    maybeRemoveCleanupFuture(call);
                     mPendingResponses.remove(callId).handleCreateConferenceFailure(
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-                            new DisconnectCause(DisconnectCause.ERROR));
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+                            new DisconnectCause(DisconnectCause.ERROR, e.toString()));
                 }
             }
 
@@ -1949,9 +1966,18 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void createConnection(final Call call, final CreateConnectionResponse response) {
         Log.i(this, "createConnection(%s) via %s.", call, getComponentName());
+        if (call != null && call.getCallSessionMetrics() != null) {
+            call.getCallSessionMetrics().setLastAppConnectionEvent(
+                    CallSessionMetrics.APP_CONNECTION_EVENT_BIND_CONNECTION_SERVICE);
+        }
         BindCallback callback = new BindCallback() {
             @Override
             public void onSuccess() {
+                if (call != null && call.getCallSessionMetrics() != null) {
+                    call.getCallSessionMetrics().setLastAppConnectionEvent(
+                            CallSessionMetrics
+                                    .APP_CONNECTION_EVENT_NOTIFY_CONNECTION_SERVICE_BOUND);
+                }
                 String callId = mCallIdMapper.getCallId(call);
                 if (callId == null) {
                     Log.i(ConnectionServiceWrapper.this, "Call not present"
@@ -2020,6 +2046,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                                 !mCallsManager.shouldShowSystemIncomingCallUi(call))
                         .setRttPipeFromInCall(call.getInCallToCsRttPipeForCs())
                         .setRttPipeToInCall(call.getCsToInCallRttPipeForCs())
+                        .setTelemetryId(call.getTelemetryId())
                         .build();
                 Runnable r = new Runnable("CSW.cC", mLock) {
                     @Override
@@ -2070,7 +2097,6 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                                             "CSW#oCC ServiceInterface is null"));
                         }
                     } else {
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
                         mServiceInterface.createConnection(
                                 call.getConnectionManagerPhoneAccount(),
                                 callId,
@@ -2079,14 +2105,11 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                                 call.isUnknown(),
                                 Log.getExternalSession(TELECOM_ABBREVIATION));
                     }
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
                 } catch (RemoteException e) {
                     Log.e(this, e, "Failure to createConnection -- %s", getComponentName());
                     maybeRemoveCleanupFuture(call);
                     mPendingResponses.remove(callId).handleCreateConnectionFailure(
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-                            new DisconnectCause(DisconnectCause.ERROR));
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+                            new DisconnectCause(DisconnectCause.ERROR, e.toString()));
                 }
             }
 
@@ -2116,9 +2139,9 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                 if (callId != null && isServiceValid("createConnectionFailed")) {
                     Log.addEvent(call, LogUtils.Events.CREATE_CONNECTION_FAILED,
                             Log.piiHandle(call.getHandle()));
-                    if (mServiceInterface != null) {
-                        try {
-                            logOutgoing("createConnectionFailed %s", callId);
+                    try {
+                        logOutgoing("createConnectionFailed %s", callId);
+                        if (mServiceInterface != null) {
                             mServiceInterface.createConnectionFailed(
                                     call.getConnectionManagerPhoneAccount(),
                                     callId,
@@ -2131,16 +2154,12 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                                             false),
                                     call.isIncoming(),
                                     Log.getExternalSession(TELECOM_ABBREVIATION));
-                        } catch (RemoteException e) {
+                            call.setDisconnectCause(new DisconnectCause(DisconnectCause.CANCELED));
+                            call.disconnect();
                         }
-                    } else {
-                        Log.w(this, "createConnectionFailed - service interface null");
+                    } catch (RemoteException e) {
                     }
                 }
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-                    call.setDisconnectCause(new DisconnectCause(DisconnectCause.CANCELED));
-                    call.disconnect();
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
             }
 
             @Override
@@ -2169,32 +2188,24 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                 if (callId != null && isServiceValid("createConferenceFailed")) {
                     Log.addEvent(call, LogUtils.Events.CREATE_CONFERENCE_FAILED,
                             Log.piiHandle(call.getHandle()));
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-                    if (mServiceInterface != null) {
-                        try {
-                            logOutgoing("createConferenceFailed %s", callId);
-                            mServiceInterface.createConferenceFailed(
-                                    call.getConnectionManagerPhoneAccount(),
-                                    callId,
-                                    new ConnectionRequest(
-                                            call.getTargetPhoneAccount(),
-                                            call.getHandle(),
-                                            call.getIntentExtras(),
-                                            call.getVideoState(),
-                                            callId,
-                                            false),
-                                    call.isIncoming(),
-                                    Log.getExternalSession(TELECOM_ABBREVIATION));
-                        } catch (RemoteException e) {
-                        }
-                    } else {
-                        Log.w(this, "createConnectionFailed - service interface null");
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+                    try {
+                        logOutgoing("createConferenceFailed %s", callId);
+                        mServiceInterface.createConferenceFailed(
+                                call.getConnectionManagerPhoneAccount(),
+                                callId,
+                                new ConnectionRequest(
+                                        call.getTargetPhoneAccount(),
+                                        call.getHandle(),
+                                        call.getIntentExtras(),
+                                        call.getVideoState(),
+                                        callId,
+                                        false),
+                                call.isIncoming(),
+                                Log.getExternalSession(TELECOM_ABBREVIATION));
+                        call.setDisconnectCause(new DisconnectCause(DisconnectCause.CANCELED));
+                        call.disconnect();
+                    } catch (RemoteException e) {
                     }
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-                    call.setDisconnectCause(new DisconnectCause(DisconnectCause.CANCELED));
-                    call.disconnect();
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
                 }
             }
 
@@ -2220,9 +2231,8 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                 if (callId != null && isServiceValid("handoverFailed")) {
                     Log.addEvent(call, LogUtils.Events.HANDOVER_FAILED,
                             Log.piiHandle(call.getHandle()));
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-                    if (mServiceInterface != null) {
-                        try {
+                    try {
+                        if (mServiceInterface != null) {
                             mServiceInterface.handoverFailed(
                                     callId,
                                     new ConnectionRequest(
@@ -2234,9 +2244,8 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                                             false),
                                     reason,
                                     Log.getExternalSession(TELECOM_ABBREVIATION));
-                        } catch (RemoteException e) {
                         }
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+                    } catch (RemoteException e) {
                     }
                 }
             }
@@ -2260,10 +2269,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
             public void onSuccess() {
                 final String callId = mCallIdMapper.getCallId(call);
                 // If still bound, tell the connection service create connection has failed.
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-                if (callId != null && isServiceValid("handoverComplete")
-                        && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+                if (callId != null && isServiceValid("handoverComplete")) {
                     try {
                         if (mServiceInterface != null) {
                             mServiceInterface.handoverComplete(
@@ -2293,9 +2299,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
         final String callId = mCallIdMapper.getCallId(call);
 
         // If still bound, tell the connection service to abort.
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("abort") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("abort")) {
             try {
                 logOutgoing("abort %s", callId);
                 mServiceInterface.abort(callId, Log.getExternalSession(TELECOM_ABBREVIATION));
@@ -2310,9 +2314,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void silence(Call call) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("silence") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("silence")) {
             try {
                 logOutgoing("silence %s", callId);
                 mServiceInterface.silence(callId, Log.getExternalSession(TELECOM_ABBREVIATION));
@@ -2325,9 +2327,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void hold(Call call) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("hold") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("hold")) {
             try {
                 logOutgoing("hold %s", callId);
                 mServiceInterface.hold(callId, Log.getExternalSession(TELECOM_ABBREVIATION));
@@ -2340,9 +2340,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void unhold(Call call) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("unhold") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("unhold")) {
             try {
                 logOutgoing("unhold %s", callId);
                 mServiceInterface.unhold(callId, Log.getExternalSession(TELECOM_ABBREVIATION));
@@ -2355,10 +2353,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void onCallAudioStateChanged(Call activeCall, CallAudioState audioState) {
         final String callId = mCallIdMapper.getCallId(activeCall);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("onCallAudioStateChanged")
-                && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("onCallAudioStateChanged")) {
             try {
                 logOutgoing("onCallAudioStateChanged %s %s", callId, audioState);
                 if (mServiceInterface != null) {
@@ -2458,9 +2453,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void disconnect(Call call) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("disconnect") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("disconnect")) {
             try {
                 logOutgoing("disconnect %s", callId);
                 mServiceInterface.disconnect(callId, Log.getExternalSession(TELECOM_ABBREVIATION));
@@ -2473,9 +2466,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void answer(Call call, int videoState) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("answer") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("answer")) {
             try {
                 logOutgoing("answer %s %d", callId, videoState);
                 if (VideoProfile.isAudioOnly(videoState)) {
@@ -2493,9 +2484,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void deflect(Call call, Uri address) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("deflect") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("deflect")) {
             try {
                 logOutgoing("deflect %s", callId);
                 mServiceInterface.deflect(callId, address,
@@ -2509,9 +2498,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void reject(Call call, boolean rejectWithMessage, String message) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("reject") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("reject")) {
             try {
                 logOutgoing("reject %s", callId);
 
@@ -2532,9 +2519,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     public void rejectWithReason(Call call,
             /*@android.telecom.Call.RejectReason*/ int rejectReason) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("rejectReason") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("rejectReason")) {
             try {
                 logOutgoing("rejectReason %s, %d", callId, rejectReason);
 
@@ -2549,9 +2534,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void transfer(Call call, Uri number, boolean isConfirmationRequired) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("transfer") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("transfer")) {
             try {
                 logOutgoing("transfer %s", callId);
                 mServiceInterface.transfer(callId, number, isConfirmationRequired,
@@ -2566,10 +2549,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     public void transfer(Call call, Call otherCall) {
         final String callId = mCallIdMapper.getCallId(call);
         final String otherCallId = mCallIdMapper.getCallId(otherCall);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && otherCallId != null && isServiceValid("consultativeTransfer")
-                && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && otherCallId != null && isServiceValid("consultativeTransfer")) {
             try {
                 logOutgoing("consultativeTransfer %s", callId);
                 mServiceInterface.consultativeTransfer(callId, otherCallId,
@@ -2583,9 +2563,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void playDtmfTone(Call call, char digit) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("playDtmfTone") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("playDtmfTone")) {
             try {
                 logOutgoing("playDtmfTone %s %c", callId, digit);
                 mServiceInterface.playDtmfTone(callId, digit,
@@ -2599,9 +2577,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void stopDtmfTone(Call call) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("stopDtmfTone") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("stopDtmfTone")) {
             try {
                 logOutgoing("stopDtmfTone %s", callId);
                 mServiceInterface.stopDtmfTone(callId,
@@ -2649,9 +2625,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void onPostDialContinue(Call call, boolean proceed) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("onPostDialContinue") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("onPostDialContinue")) {
             try {
                 logOutgoing("onPostDialContinue %s %b", callId, proceed);
                 mServiceInterface.onPostDialContinue(callId, proceed,
@@ -2665,10 +2639,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     public void conference(final Call call, Call otherCall) {
         final String callId = mCallIdMapper.getCallId(call);
         final String otherCallId = mCallIdMapper.getCallId(otherCall);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && otherCallId != null && isServiceValid("conference")
-                && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && otherCallId != null && isServiceValid("conference")) {
             try {
                 logOutgoing("conference %s %s", callId, otherCallId);
                 mServiceInterface.conference(callId, otherCallId,
@@ -2681,9 +2652,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void splitFromConference(Call call) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("splitFromConference") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("splitFromConference")) {
             try {
                 logOutgoing("splitFromConference %s", callId);
                 mServiceInterface.splitFromConference(callId,
@@ -2696,9 +2665,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void mergeConference(Call call) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("mergeConference") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("mergeConference")) {
             try {
                 logOutgoing("mergeConference %s", callId);
                 mServiceInterface.mergeConference(callId,
@@ -2711,9 +2678,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void swapConference(Call call) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("swapConference") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("swapConference")) {
             try {
                 logOutgoing("swapConference %s", callId);
                 mServiceInterface.swapConference(callId,
@@ -2726,10 +2691,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void addConferenceParticipants(Call call, List<Uri> participants) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("addConferenceParticipants")
-                && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("addConferenceParticipants")) {
             try {
                 logOutgoing("addConferenceParticipants %s", callId);
                 mServiceInterface.addConferenceParticipants(callId, participants,
@@ -2742,9 +2704,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void pullExternalCall(Call call) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("pullExternalCall") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("pullExternalCall")) {
             try {
                 logOutgoing("pullExternalCall %s", callId);
                 mServiceInterface.pullExternalCall(callId,
@@ -2757,9 +2717,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @Override
     public void sendCallEvent(Call call, String event, Bundle extras) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("sendCallEvent") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("sendCallEvent")) {
             try {
                 logOutgoing("sendCallEvent %s %s", callId, event);
                 mServiceInterface.sendCallEvent(callId, event, extras,
@@ -2792,28 +2750,38 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
         }
     }
 
-    @VisibleForTesting
     public void onExtrasChanged(Call call, Bundle extras) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("onExtrasChanged") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("onExtrasChanged")) {
             try {
                 logOutgoing("onExtrasChanged %s %s", callId, extras);
                 mServiceInterface.onExtrasChanged(callId, extras,
                         Log.getExternalSession(TELECOM_ABBREVIATION));
-            } catch (RemoteException ignored) {
+            } catch (RemoteException e) {
+                Log.e(this, e, "Remote exception calling onExtrasChanged");
             }
         }
+    }
+
+    /**
+     * Propagates the telemetry ID and cumulative extras to the ConnectionService for dynamically
+     * added conferences and connections.
+     */
+    @VisibleForTesting
+    public void syncTelemetryIdWithExtras(Call call, Bundle extras) {
+        if (call == null || call.getTelemetryId() == -1) {
+            return;
+        }
+        Bundle bundleToSend = (extras == null) ? new Bundle() : new Bundle(extras);
+        bundleToSend.putInt(Connection.EXTRA_TELEMETRY_ID, call.getTelemetryId());
+        onExtrasChanged(call, bundleToSend);
     }
 
     @VisibleForTesting
     public void startRtt(Call call, ParcelFileDescriptor fromInCall,
             ParcelFileDescriptor toInCall) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("startRtt") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("startRtt")) {
             try {
                 logOutgoing("startRtt: %s %s %s", callId, fromInCall, toInCall);
                 mServiceInterface.startRtt(callId, fromInCall, toInCall,
@@ -2826,9 +2794,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void stopRtt(Call call) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("stopRtt") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("stopRtt")) {
             try {
                 logOutgoing("stopRtt: %s", callId);
                 mServiceInterface.stopRtt(callId, Log.getExternalSession(TELECOM_ABBREVIATION));
@@ -2841,9 +2807,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     public void respondToRttRequest(
             Call call, ParcelFileDescriptor fromInCall, ParcelFileDescriptor toInCall) {
         final String callId = mCallIdMapper.getCallId(call);
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-        if (callId != null && isServiceValid("respondToRttRequest") && mServiceInterface != null) {
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+        if (callId != null && isServiceValid("respondToRttRequest")) {
             try {
                 logOutgoing("respondToRttRequest: %s %s %s", callId, fromInCall, toInCall);
                 mServiceInterface.respondToRttUpgradeRequest(
@@ -2897,17 +2861,13 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
             @Override
             public void onSuccess() {
                 if (!isServiceValid("connectionServiceFocusLost")) return;
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-                if (mServiceInterface != null) {
-                    try {
+                try {
+                    if (mServiceInterface != null) {
                         mServiceInterface.connectionServiceFocusLost(
-                               Log.getExternalSession(TELECOM_ABBREVIATION));
-                    } catch (RemoteException ignored) {
-                        Log.d(this, "failed to inform the focus lost event");
+                                Log.getExternalSession(TELECOM_ABBREVIATION));
                     }
-                } else {
-                    Log.w(this, "connectionServiceFocusLost - failed to inform focus lost event");
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+                } catch (RemoteException ignored) {
+                    Log.d(this, "failed to inform the focus lost event");
                 }
             }
 
@@ -2923,17 +2883,13 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
             @Override
             public void onSuccess() {
                 if (!isServiceValid("connectionServiceFocusGained")) return;
-// QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
-                if (mServiceInterface != null) {
-                   try {
-                       mServiceInterface.connectionServiceFocusGained(
-                               Log.getExternalSession(TELECOM_ABBREVIATION));
-                    } catch (RemoteException ignored) {
-                        Log.d(this, "failed to inform the focus gained event");
+                try {
+                    if (mServiceInterface != null) {
+                        mServiceInterface.connectionServiceFocusGained(
+                                Log.getExternalSession(TELECOM_ABBREVIATION));
                     }
-                } else {
-                    Log.w(this, "connectionServiceFocusGained - failed to inform focus lost event");
-// QTI_END: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
+                } catch (RemoteException ignored) {
+                    Log.d(this, "failed to inform the focus gained event");
                 }
             }
 
@@ -3185,5 +3141,76 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void addPendingResponse(String callId, CreateConnectionResponse response) {
         mPendingResponses.put(callId, response);
+    }
+
+    private boolean isCallerEligibleToManagePhoneAccount(PhoneAccountHandle phoneAccountHandle,
+            UserHandle userHandle, int callingUid, boolean hasCrossUserAccess) {
+        if (phoneAccountHandle == null) return false;
+
+        if (callingUid == Process.SYSTEM_UID) {
+            return true;
+        }
+
+        List<PhoneAccountHandle> accountHandles =
+                mPhoneAccountRegistrar.getCallCapablePhoneAccounts(null /*uriScheme*/,
+                        false /*includeDisabledAccounts*/, userHandle, 0 /*capabilities*/,
+                        0 /*excludedCapabilities*/, hasCrossUserAccess);
+        for (PhoneAccountHandle accountHandle : accountHandles) {
+            if (accountHandle.equals(phoneAccountHandle)) {
+                return true;
+            }
+        }
+
+        for (PhoneAccountHandle handle :
+                mPhoneAccountRegistrar.getSelfManagedPhoneAccounts(userHandle)) {
+            if (phoneAccountHandle.equals(handle)) {
+                return true;
+            }
+        }
+
+        // Allow the Sim call manager account as well, even if its disabled.
+        // Search all SIM PhoneAccounts to see if there is a SIM call manager
+        // associated with any of them and verify that the calling handle matches.
+        for (PhoneAccountHandle handle :
+                mPhoneAccountRegistrar.getSimPhoneAccounts(userHandle)) {
+            int subId = mPhoneAccountRegistrar.getSubscriptionIdForPhoneAccount(handle);
+            PhoneAccountHandle connectionMgrHandle =
+                    mPhoneAccountRegistrar.getSimCallManager(subId, userHandle);
+            if (phoneAccountHandle.equals(connectionMgrHandle)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public PhoneAccountHandle verifyCallerEligibleToManageConference(Call alreadyAddedConnection,
+            int callingUid) {
+        PhoneAccountHandle handleToCheck =
+                alreadyAddedConnection.getTargetPhoneAccount();
+        if (handleToCheck != null && handleToCheck.getComponentName() != null) {
+            try {
+                mAppOpsManager.checkPackage(callingUid,
+                        handleToCheck.getComponentName().getPackageName());
+            } catch (SecurityException e) {
+                PhoneAccountHandle delegateHandle = alreadyAddedConnection
+                        .getDelegatePhoneAccountHandle();
+                if (delegateHandle != null
+                        && delegateHandle.getComponentName() != null) {
+                    Log.w(this, "isCallerEligibleToManageConference: caller not eligible with"
+                            + " conference tpac (%s). Trying against delegate",
+                            handleToCheck.getComponentName().getPackageName());
+                    mAppOpsManager.checkPackage(callingUid,
+                            delegateHandle.getComponentName().getPackageName());
+                    // Switch handleToCheck to the authorized delegate to be
+                    // correctly evaluated below
+                    handleToCheck = delegateHandle;
+                } else {
+                    // No workable delegate to fall back to, so we MUST re-throw
+                    // the original security exception
+                    throw e;
+                }
+            }
+        }
+        return handleToCheck;
     }
 }

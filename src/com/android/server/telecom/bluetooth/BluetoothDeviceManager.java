@@ -319,6 +319,7 @@ public class BluetoothDeviceManager {
     private BluetoothLeAudio mBluetoothLeAudioService;
     private BluetoothAdapter mBluetoothAdapter;
     private AudioManager mAudioManager;
+    private boolean mIsScoManagedByAudio;
     private Executor mExecutor;
     private CallAudioRouteAdapter mCallAudioRouteAdapter;
     private CallsManager mCallsManager;
@@ -338,6 +339,9 @@ public class BluetoothDeviceManager {
         }
         mBluetoothHeadsetFuture = new CompletableFuture<>();
         mAudioManager = context.getSystemService(AudioManager.class);
+        if (mAudioManager != null) {
+            mIsScoManagedByAudio = mAudioManager.isScoManagedByAudio();
+        }
         mExecutor = context.getMainExecutor();
     }
 
@@ -505,10 +509,6 @@ public class BluetoothDeviceManager {
                 /* Check if group is known. */
                 if (!mGroupsByDevice.containsKey(device)) {
                     int groupId = mBluetoothLeAudioService.getGroupId(device);
-// QTI_BEGIN: 2022-10-07: Telephony: Disable Le Audio communication flag before notifying audio lost
-                    Log.i(this, "onDeviceConnected: Device: " + device.getAddress()
-                           + " groupId: " + groupId);
-// QTI_END: 2022-10-07: Telephony: Disable Le Audio communication flag before notifying audio lost
                     /* If it is not yet assigned, then it will be provided in the callback */
                     if (groupId != BluetoothLeAudio.GROUP_ID_INVALID) {
                         mGroupsByDevice.put(device, groupId);
@@ -568,9 +568,6 @@ public class BluetoothDeviceManager {
     }
 
     public int disconnectSco() {
-// QTI_BEGIN: 2022-10-07: Telephony: Disable Le Audio communication flag before notifying audio lost
-        Log.i(this, "disconnectSco");
-// QTI_END: 2022-10-07: Telephony: Disable Le Audio communication flag before notifying audio lost
         int result = BluetoothStatusCodes.ERROR_UNKNOWN;
         if (getBluetoothHeadset() == null) {
             Log.w(this, "disconnectSco: Trying to disconnect audio but no headset service exists.");
@@ -608,7 +605,7 @@ public class BluetoothDeviceManager {
             return true;
         }
         boolean success = true;
-        if (!com.android.internal.telecom.flags.Flags.callAudioRouteRf()) {
+        if (!mCallAudioRouteAdapter.isCallAudioRouteRf()) {
             success = mAudioManager.setCommunicationDevice(deviceInfo);
         }
         Log.i(this, "setCommunicationDeviceForAddress: "
@@ -689,6 +686,11 @@ public class BluetoothDeviceManager {
             }
             int groupId = mBluetoothLeAudioService.getGroupId(bluetoothDevice);
             return mBluetoothLeAudioService.isInbandRingtoneEnabled(groupId);
+        } else if (audioRouteType == AudioRoute.TYPE_BLUETOOTH_HA
+                && com.android.internal.telecom.flags.Flags.ashaRingerVibrateFix()) {
+            Log.i(this, "isInbandRingEnabled: ASHA Hearing Aid device: %s, returning true",
+                    bluetoothDevice);
+            return true;
         } else {
             if (getBluetoothHeadset() == null) {
                 Log.i(this, "isInbandRingEnabled: no headset service available.");
@@ -703,6 +705,10 @@ public class BluetoothDeviceManager {
 
     public void setCallAudioRouteAdapter(CallAudioRouteAdapter adapter) {
         mCallAudioRouteAdapter = adapter;
+    }
+
+    public CallAudioRouteAdapter getCallAudioRouteAdapter() {
+        return mCallAudioRouteAdapter;
     }
 
     public void dump(IndentingPrintWriter pw) {

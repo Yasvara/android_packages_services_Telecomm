@@ -19,35 +19,32 @@ package com.android.server.telecom;
 import android.content.ComponentName;
 import android.content.Context;
 import android.net.Uri;
-// QTI_BEGIN: 2018-03-07: Telephony: Emergency Number Implementation for SS & DS
 import android.telecom.Log;
-// QTI_END: 2018-03-07: Telephony: Emergency Number Implementation for SS & DS
 import android.telecom.PhoneAccount;
 import android.telecom.PhoneAccountHandle;
 import android.telephony.PhoneNumberUtils;
 import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyManager;
+import android.text.TextUtils;
 
 import com.android.internal.annotations.VisibleForTesting;
 
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Utilities to deal with the system telephony services. The system telephony services are treated
  * differently from 3rd party services in some situations (emergency calls, audio focus, etc...).
  */
 public final class TelephonyUtil {
+    private static final String TAG = "TelephonyUtil";
     private static final String TELEPHONY_PACKAGE_NAME = "com.android.phone";
 
     private static final String PSTN_CALL_SERVICE_CLASS_NAME =
             "com.android.services.telephony.TelephonyConnectionService";
 
-// QTI_BEGIN: 2018-03-07: Telephony: Emergency Number Implementation for SS & DS
-    private static final String LOG_TAG = "TelephonyUtil";
-
-// QTI_END: 2018-03-07: Telephony: Emergency Number Implementation for SS & DS
     private static final PhoneAccountHandle DEFAULT_EMERGENCY_PHONE_ACCOUNT_HANDLE =
             new PhoneAccountHandle(
                     new ComponentName(TELEPHONY_PACKAGE_NAME, PSTN_CALL_SERVICE_CLASS_NAME), "E");
@@ -84,7 +81,31 @@ public final class TelephonyUtil {
         } catch (UnsupportedOperationException | IllegalStateException ignored) {
             return false;
         }
-// QTI_BEGIN: 2018-03-07: Telephony: Emergency Number Implementation for SS & DS
     }
-// QTI_END: 2018-03-07: Telephony: Emergency Number Implementation for SS & DS
+
+    /**
+     * Get the current country code
+     *
+     * @param context the context
+     * @return the current country code
+     */
+    public static String getCurrentCountryIso(Context context) {
+        // Without framework function calls, this seems to be the most accurate location service
+        // we can rely on.
+        final TelephonyManager telephonyManager =
+                context.getSystemService(TelephonyManager.class);
+        String countryIso;
+        try {
+            countryIso = telephonyManager.getNetworkCountryIso().toUpperCase(Locale.ROOT);
+        } catch (UnsupportedOperationException ignored) {
+            countryIso = null;
+        }
+
+        if (TextUtils.isEmpty(countryIso)) {
+            countryIso = Locale.getDefault().getCountry();
+            Log.w(TAG, "No CountryDetector; falling back to countryIso based on locale: "
+                    + countryIso);
+        }
+        return countryIso;
+    }
 }

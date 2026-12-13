@@ -12,10 +12,6 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
- *
- * Changes from Qualcomm Technologies, Inc. are provided under the following license:
- * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
- * SPDX-License-Identifier: BSD-3-Clause-Clear
  */
 
 package com.android.server.telecom.callsequencing;
@@ -101,6 +97,8 @@ public class CallSequencingController {
             "Cannot hold active call";
     private static final String KEY_SHOW_VOWIFI_DROP_DIALOG_ON_DSDS_BOOL =
             "show_vowifi_drop_dialog_on_dsds_bool";
+    private static final String MO_UNHOLDABLE_CALL_RESOURCE = "callFailed_unholdable_call";
+    private static final String UNHOLDABLE_DIALING_CALL_RESOURCE = "callFailed_dialing_call";
     private static final long ERROR_DIALOG_DELAY_MS = 200L;
 
     public CallSequencingController(CallsManager callsManager, Context context,
@@ -281,81 +279,7 @@ public class CallSequencingController {
         Log.i(this, "holdActiveCallForNewCallWithSequencing, newCall: %s, "
                         + "activeCall: %s", call.getId(),
                 (activeCall == null ? "<none>" : activeCall.getId()));
-        boolean isActiveCallHfp = mCallsManager.isCallHfp(activeCall);
         if (activeCall != null && activeCall != call) {
-            // CallSequencingController logic checks if sequencing is required
-            // based on whether the calls are on the same phone account. If
-            // the calls are on different accounts, it assumes sequencing is not
-            // required. However, for HFP calls, even though the same phone account
-            // is used, sequencing is required if disconnecting a call before holding
-            // the active call for ACTIVE + HELD + INCOMING usecases.
-            // Specific handling is also required if the INCOMING call is an HFP call,
-            // as requests to disconnect/hold another HFP call will be ignored.
-            Call heldCall = mCallsManager.getFirstCallWithState(CallState.ON_HOLD);
-            if (call.getState() == CallState.RINGING && heldCall != null) {
-                boolean isHeldCallHfp = mCallsManager.isCallHfp(heldCall);
-                // if either the held call or active call is HFP, do not use CompletableFutures
-                // as the request will be ignored in HeadsetClientStateMachine or sequencing
-                // is required for HFP calls
-                // if other calls are both cellular calls, then use legacy CompletableFuture logic
-                if (isHeldCallHfp || isActiveCallHfp) {
-                    Log.i(this, "holdActiveCallForNewCallWithSequencing" +
-                            " handling hfp call usecases");
-                    // Usecase: ACTIVE cellular call + HELD HFP call + INCOMING HFP call
-                    // Legacy flow is to disconnect the HELD call and hold the ACTIVE call
-                    // This can result in a HELD cellular call + HELD HFP call + ACTIVE HFP call
-                    // To avoid the above issue, disconnect the active cellular call
-                    boolean isIncomingCallHfp = mCallsManager.isCallHfp(call);
-                    if (!isActiveCallHfp && isHeldCallHfp && isIncomingCallHfp) {
-                        Log.d(this,"holdActiveCallForNewCallWithSequencing" +
-                                " disconnect active cellular call");
-                        return activeCall.disconnect();
-                    }
-                    // Usecase: ACTIVE cellular call + HELD HFP call + INCOMING cellular call
-                    // if the active call is a cellular call and does not support HOLD,
-                    // then disconnect the active call.
-                    // HFP calls by default support hold
-                    if (!mCallsManager.supportsHold(activeCall)) {
-                        Log.d(this, "holdActiveCallForNewCallWithSequencing" +
-                                "active call does not support hold");
-                        return activeCall.disconnect();
-                    }
-                    CompletableFuture<Boolean> disconnectFutureHfp = null;
-                    if (!(isHeldCallHfp && isIncomingCallHfp)) {
-                        disconnectFutureHfp = heldCall.disconnect();
-                    }
-                    // if the active call is HFP and the incoming call is HFP, the hold request is
-                    // ignored at HeadsetClientStateMachine
-                    // if the active call is cellular and the incoming call is cellular,
-                    // the hold request is ignored. As part of ImsPhoneCallTracker#acceptCall
-                    // it will trigger a request to hold the active call for the waiting call
-                    if ((isActiveCallHfp && isIncomingCallHfp) ||
-                            (!isActiveCallHfp && !isIncomingCallHfp)) {
-                        return disconnectFutureHfp != null ?
-                                disconnectFutureHfp : CompletableFuture.completedFuture(true);
-                    } else {
-                        if (disconnectFutureHfp == null) {
-                            return activeCall.hold();
-                        } else {
-                            return disconnectFutureHfp
-                                    .thenComposeAsync((result) -> {
-                                        if (result) {
-                                            return activeCall.hold().thenCompose((holdSuccess) -> {
-                                                if (holdSuccess) {
-                                                    call.increaseHeldByThisCallCount();
-                                                }
-                                                return CompletableFuture.completedFuture(
-                                                        holdSuccess);
-                                        });
-                                    }
-                                    return CompletableFuture.completedFuture(false);
-                            }, new LoggedHandlerExecutor(mHandler,
-                                "CSC.hACFNCWS", mCallsManager.getLock()));
-                        }
-                    }
-                }
-            }
-
             boolean isSequencingRequiredActiveAndCall = !arePhoneAccountsSame(call, activeCall);
             if (mCallsManager.canHold(activeCall)) {
                 CompletableFuture<Boolean> holdFuture = activeCall.hold("swap to " + call.getId());
@@ -363,6 +287,23 @@ public class CallSequencingController {
                         ? holdFuture
                         : CompletableFuture.completedFuture(true);
             } else if (mCallsManager.supportsHold(activeCall)) {
+                // If the active call was in DIALING state, show an error dialog to indicate this
+                // to the user instead of silently handling the failure. Even if we have a held
+                // call, it doesn't make sense to disconnect it knowing that the hold on the active
+                // call will still fail.
+                if (com.android.internal.telecom.flags.Flags.dialingCallErrorDialog()
+                        && activeCall.getState() == CallState.DIALING) {
+                    if (isVoipCall(activeCall)) {
+                        CompletableFuture<Boolean> disconnectFuture = activeCall.disconnect(
+                                "Disconnect dialing call in favor of " + call.getId());
+                        return isSequencingRequiredActiveAndCall ? disconnectFuture
+                                : CompletableFuture.completedFuture(true);
+                    } else {
+                        showErrorDialogForCannotHoldCall(activeCall,
+                                UNHOLDABLE_DIALING_CALL_RESOURCE, false /* setCallFailure */);
+                        return CompletableFuture.completedFuture(false);
+                    }
+                }
                 // Handle the case where active call supports hold but can't currently be held.
                 // In this case, we'll look for the currently held call to disconnect prior to
                 // holding the active call.
@@ -381,6 +322,7 @@ public class CallSequencingController {
                 // Call C (Incoming) - PA1          Call C (Incoming) - PA2
                 // We should ensure that only operations across phone accounts require sequencing.
                 // Otherwise, we can send the requests up til the focus call state in question.
+                Call heldCall = mCallsManager.getFirstCallWithState(CallState.ON_HOLD);
                 CompletableFuture<Boolean> disconnectFutureHandler = null;
 
                 boolean isSequencingRequiredHeldAndActive = false;
@@ -500,7 +442,6 @@ public class CallSequencingController {
         Call activeCall = (Call) mCallsManager.getConnectionServiceFocusManager()
                 .getCurrentFocusCall();
         String activeCallId = null;
-        boolean isHfpCallPresent = mCallsManager.isHfpCallPresent();
         boolean isSequencingRequiredActiveAndCall = false;
         if (activeCall != null && !activeCall.isLocallyDisconnecting()) {
             activeCallId = activeCall.getId();
@@ -537,8 +478,7 @@ public class CallSequencingController {
         }
 
         // Verify call state was changed to ACTIVE state
-        if ((isSequencingRequiredActiveAndCall || isHfpCallPresent) &&
-            unholdCallFutureHandler != null) {
+        if (isSequencingRequiredActiveAndCall && unholdCallFutureHandler != null) {
             String fixedActiveCallId = activeCallId;
             // Only attempt to unhold call if previous request to hold/disconnect call (on different
             // phone account) succeeded.
@@ -645,12 +585,6 @@ public class CallSequencingController {
         if (emergencyCall == liveCall || disconnectedCalls.contains(liveCall)) {
             return transactionFuture;
         }
-        // Disconnect all HFP calls to avoid an ACTIVE + ACTIVE conflict.
-        // BluetoothInCallService isn't guaranteed to hold calls
-        // and HFP calls are in a different phone account from
-        // cellular calls. It is safer to disconnect HFP calls here
-        // than to attempt to hold them.
-        mCallsManager.disconnectAllHfpCalls();
 
         // After having rejected any potential ringing call as well as calls that aren't supported
         // during emergency calls (refer to disconnectCallsForEmergencyCall logic), we can
@@ -977,7 +911,8 @@ public class CallSequencingController {
         // confirmation dialog for the user to disconnect the ongoing SM call after this future
         // completes.
         if (!liveCall.isSelfManaged()) {
-            showErrorDialogForCannotHoldCall(call, true);
+            showErrorDialogForCannotHoldCall(call, MO_UNHOLDABLE_CALL_RESOURCE,
+                    true /* setCallFailure */);
         }
         return CompletableFuture.completedFuture(false);
     }
@@ -1290,13 +1225,12 @@ public class CallSequencingController {
         }
         // Check if the active call doesn't support hold. If it doesn't we should indicate to the
         // user via the EXTRA_ANSWERING_DROPS_FG_CALL extra that the call would be dropped by
-        // answering the incoming call. Also set the extra when answering an incoming VoWiFi call
-        // with an ongoing VoLTE call on another sim. Whether the warning is display to the
-        // user will depend on the carrier config (show_vowifi_drop_dialog_on_dsds_bool).
-        boolean dropFgVolteForWifi = !mCallsManager.isDsdaCallingPossible()
-                && showWifiDropDialogOnDsds(activeCall.getTargetPhoneAccount())
-                && activeCall.wasVolte() && incomingCall.wasWifi();
-        if (dropFgVolteForWifi || !mCallsManager.supportsHold(activeCall)) {
+        // answering the incoming call. Also set the extra when DSDS mode is enabled. We can assume
+        // that one call (either the active or the incoming call) will be over WiFi.
+        boolean dropFgInDsds = !mCallsManager.isDsdaCallingPossible()
+                && isManagedCall(activeCall) && isManagedCall(incomingCall)
+                && showWifiDropDialogOnDsds(activeCall.getTargetPhoneAccount());
+        if (dropFgInDsds || !mCallsManager.supportsHold(activeCall)) {
             CharSequence droppedApp = activeCall.getTargetPhoneAccountLabel();
             Bundle dropCallExtras = new Bundle();
             dropCallExtras.putBoolean(Connection.EXTRA_ANSWERING_DROPS_FG_CALL, true);
@@ -1334,15 +1268,16 @@ public class CallSequencingController {
         String reason = " can't place outgoing call with an unanswered incoming call.";
         if (com.android.internal.telecom.flags.Flags.addEscapeHatchForStuckVoip()) {
             Call ringingCall = mCallsManager.getRingingOrSimulatedRingingCall();
-            CharSequence name =
-                    ringingCall != null ? ringingCall.getTargetPhoneAccountLabel() : null;
-            UserUtil.startCallConfirmation(mContext, mTelecomPackageName,
-                    name, TAG, reason, call.getId());
-        } else {
-            int resourceId = TelecomResourceId.getIdentifier(mContext,
-                    "callFailed_already_ringing", "string");
-            showErrorDialogForFailedCall(call, null, resourceId, reason);
+            if (ringingCall != null && !ringingCall.isManaged()) {
+                CharSequence name = ringingCall.getTargetPhoneAccountLabel();
+                UserUtil.startCallConfirmation(mContext, mTelecomPackageName,
+                        name, TAG, reason, call.getId());
+                return;
+            }
         }
+        int resourceId = TelecomResourceId.getIdentifier(mContext,
+                "callFailed_already_ringing", "string");
+        showErrorDialogForFailedCall(call, null, resourceId, reason);
     }
 
     private void showErrorDialogForCannotSwapCall(Call call) {
@@ -1353,14 +1288,14 @@ public class CallSequencingController {
         showErrorDialogForFailedCall(call, null, resourceId, reason);
     }
 
-    private void showErrorDialogForCannotHoldCall(Call call, boolean setCallFailure) {
+    private void showErrorDialogForCannotHoldCall(Call call, String resourceIdentifier,
+            boolean setCallFailure) {
         CallFailureCause cause = null;
         if (setCallFailure) {
             cause = CallFailureCause.CANNOT_HOLD_CALL;
         }
-        int resourceId = TelecomResourceId.getIdentifier(mContext,
-                "callFailed_unholdable_call", "string");
-        String reason = " unable to hold live call. Disconnect the unholdable call.";
+        int resourceId = TelecomResourceId.getIdentifier(mContext, resourceIdentifier, "string");
+        String reason = " unable to hold live call.";
         showErrorDialogForFailedCall(call, cause, resourceId, reason);
     }
 

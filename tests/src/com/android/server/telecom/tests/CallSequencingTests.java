@@ -129,6 +129,7 @@ public class CallSequencingTests extends TelecomTestCase {
     public void setUp() throws Exception {
         super.setUp();
         when(mContext.getResources()).thenReturn(mResources);
+        when(mContext.getMainExecutor()).thenReturn(Runnable::run);
         TelecomResourceId.setTelecomContext(mContext);
         mController = new CallSequencingController(mCallsManager, mContext, mClockProxy,
                 mAnomalyReporter, mTimeoutsAdapter, mMetricsController, mMmiUtils,
@@ -456,6 +457,49 @@ public class CallSequencingTests extends TelecomTestCase {
 
     @Test
     @SmallTest
+    @EnableFlags(Flags.FLAG_DIALING_CALL_ERROR_DIALOG)
+    public void testHoldCallForNewCall_DialingCall_ShowsErrorDialogAndFails() {
+        setPhoneAccounts(mNewCall, mActiveCall, false);
+        setActiveCallFocus(mActiveCall);
+        when(mActiveCall.getState()).thenReturn(CallState.DIALING);
+        when(mCallsManager.canHold(mActiveCall)).thenReturn(false);
+        when(mCallsManager.supportsHold(mActiveCall)).thenReturn(true);
+
+        CompletableFuture<Boolean> resultFuture = mController
+                .holdActiveCallForNewCallWithSequencing(mNewCall,
+                        CallsManager.REQUEST_ORIGIN_UNKNOWN);
+
+        assertFalse(waitForFutureResult(resultFuture, true));
+
+        ArgumentCaptor<Intent> intentCaptor = ArgumentCaptor.forClass(Intent.class);
+        verify(mContext, timeout(SEQUENCING_TIMEOUT_MS)).startActivityAsUser(
+                intentCaptor.capture(), eq(UserHandle.CURRENT));
+        Intent intent = intentCaptor.getValue();
+        assertEquals(UiConstants.COMPONENT_ERROR_DIALOG,
+                intent.getComponent().getClassName());
+    }
+
+    @Test
+    @SmallTest
+    @DisableFlags(Flags.FLAG_DIALING_CALL_ERROR_DIALOG)
+    public void testHoldCallForNewCall_DialingCall_FlagDisabled() {
+        setPhoneAccounts(mNewCall, mActiveCall, false);
+        setActiveCallFocus(mActiveCall);
+        when(mActiveCall.getState()).thenReturn(CallState.DIALING);
+        when(mCallsManager.canHold(mActiveCall)).thenReturn(false);
+        when(mCallsManager.supportsHold(mActiveCall)).thenReturn(true);
+        when(mCallsManager.getFirstCallWithState(anyInt())).thenReturn(null);
+        when(mActiveCall.hold()).thenReturn(CompletableFuture.completedFuture(false));
+
+        CompletableFuture<Boolean> resultFuture = mController
+                .holdActiveCallForNewCallWithSequencing(mNewCall,
+                        CallsManager.REQUEST_ORIGIN_UNKNOWN);
+
+        verify(mContext, never()).startActivityAsUser(any(Intent.class), any(UserHandle.class));
+    }
+
+    @Test
+    @SmallTest
     public void testHoldCallForNewCall_DoesNotSupportHold_SameManagedPA() {
         setPhoneAccounts(mNewCall, mActiveCall, true);
         setActiveCallFocus(mActiveCall);
@@ -565,6 +609,13 @@ public class CallSequencingTests extends TelecomTestCase {
         // Verify unhold is never reached.
         verify(mCallsManager, never())
                 .requestActionUnholdCall(eq(mHeldCall), anyString());
+        // Verify error dialog is shown.
+        ArgumentCaptor<Intent> intentCaptor = ArgumentCaptor.forClass(Intent.class);
+        verify(mContext, timeout(SEQUENCING_TIMEOUT_MS)).startActivityAsUser(
+                intentCaptor.capture(), eq(UserHandle.CURRENT));
+        Intent intent = intentCaptor.getValue();
+        assertEquals(UiConstants.COMPONENT_ERROR_DIALOG,
+                intent.getComponent().getClassName());
     }
 
     @SmallTest
@@ -719,6 +770,7 @@ public class CallSequencingTests extends TelecomTestCase {
         when(mNewCall.isSelfManaged()).thenReturn(false);
         when(mCallsManager.hasManagedRingingOrSimulatedRingingCall()).thenReturn(true);
         when(mCallsManager.getRingingOrSimulatedRingingCall()).thenReturn(mRingingCall);
+        when(mRingingCall.isManaged()).thenReturn(false);
         when(mRingingCall.getTargetPhoneAccountLabel()).thenReturn("TestApp");
 
         CompletableFuture<Boolean> future = mController.makeRoomForOutgoingCall(false, mNewCall);
@@ -733,6 +785,26 @@ public class CallSequencingTests extends TelecomTestCase {
                 UiConstants.EXTRA_ONGOING_APP_NAME).toString());
         assertEquals(NEW_CALL_ID, intent.getStringExtra(
                 UiConstants.EXTRA_OUTGOING_CALL_ID));
+    }
+
+    @Test
+    @SmallTest
+    @EnableFlags(Flags.FLAG_ADD_ESCAPE_HATCH_FOR_STUCK_VOIP)
+    public void testMakeRoomForOutgoingCallFail_RingingCall_FlagEnabled_ManagedCall() {
+        when(mNewCall.isSelfManaged()).thenReturn(false);
+        when(mCallsManager.hasManagedRingingOrSimulatedRingingCall()).thenReturn(true);
+        when(mCallsManager.getRingingOrSimulatedRingingCall()).thenReturn(mRingingCall);
+        when(mRingingCall.isManaged()).thenReturn(true);
+
+        CompletableFuture<Boolean> future = mController.makeRoomForOutgoingCall(false, mNewCall);
+        assertFalse(waitForFutureResult(future, true));
+
+        ArgumentCaptor<Intent> intentCaptor = ArgumentCaptor.forClass(Intent.class);
+        verify(mContext, timeout(SEQUENCING_TIMEOUT_MS)).startActivityAsUser(
+                intentCaptor.capture(), eq(UserHandle.CURRENT));
+        Intent intent = intentCaptor.getValue();
+        assertEquals(UiConstants.COMPONENT_ERROR_DIALOG,
+                intent.getComponent().getClassName());
     }
 
     @Test
@@ -860,6 +932,29 @@ public class CallSequencingTests extends TelecomTestCase {
 
     @Test
     @SmallTest
+    public void testMaybeAddAnsweringCallDropsFg_VoWiFi_VoLTE() {
+        PersistableBundle bundle = new PersistableBundle();
+        bundle.putBoolean(CarrierConfigManager.KEY_SHOW_VOWIFI_DROP_DIALOG_ON_DSDS_BOOL, true);
+        when(mCallsManager.isDsdaCallingPossible()).thenReturn(false);
+        when(mCallsManager.getCarrierConfigForPhoneAccount(any())).thenReturn(bundle);
+        when(mActiveCall.wasWifi()).thenReturn(true);
+        when(mNewCall.wasVolte()).thenReturn(true);
+        when(mActiveCall.getTargetPhoneAccountLabel()).thenReturn("ActiveApp");
+        setPhoneAccounts(mNewCall, mActiveCall, false);
+        when(mCallsManager.supportsHold(mActiveCall)).thenReturn(true);
+
+        mController.maybeAddAnsweringCallDropsFg(mActiveCall, mNewCall);
+
+        ArgumentCaptor<Bundle> bundleCaptor = ArgumentCaptor.forClass(Bundle.class);
+        verify(mNewCall).putInternalExtras(bundleCaptor.capture());
+        Bundle resultBundle = bundleCaptor.getValue();
+        assertTrue(resultBundle.getBoolean(Connection.EXTRA_ANSWERING_DROPS_FG_CALL));
+        assertEquals("ActiveApp", resultBundle.getCharSequence(
+                Connection.EXTRA_ANSWERING_DROPS_FG_CALL_APP_NAME));
+    }
+
+    @Test
+    @SmallTest
     public void testMaybeAddAnsweringCallDropsFg_VoLTE_VoWiFi_ConfigDisabled() {
         PersistableBundle bundle = new PersistableBundle();
         bundle.putBoolean(CarrierConfigManager.KEY_SHOW_VOWIFI_DROP_DIALOG_ON_DSDS_BOOL, false);
@@ -891,22 +986,6 @@ public class CallSequencingTests extends TelecomTestCase {
         setPhoneAccounts(mNewCall, mActiveCall, false);
 
         mController.maybeAddAnsweringCallDropsFg(mActiveCall, mNewCall);
-        verify(mNewCall, never()).putInternalExtras(any(Bundle.class));
-    }
-
-    @Test
-    @SmallTest
-    public void testMaybeAddAnsweringCallDropsFg_NoVoLTE_VoWiFi() {
-        PersistableBundle bundle = new PersistableBundle();
-        bundle.putBoolean(CarrierConfigManager.KEY_SHOW_VOWIFI_DROP_DIALOG_ON_DSDS_BOOL, true);
-        when(mCallsManager.getCarrierConfigForPhoneAccount(any())).thenReturn(bundle);
-        when(mActiveCall.wasVolte()).thenReturn(false);
-        when(mNewCall.wasWifi()).thenReturn(true);
-        setPhoneAccounts(mNewCall, mActiveCall, false);
-        when(mCallsManager.supportsHold(mActiveCall)).thenReturn(true);
-
-        mController.maybeAddAnsweringCallDropsFg(mActiveCall, mNewCall);
-
         verify(mNewCall, never()).putInternalExtras(any(Bundle.class));
     }
 

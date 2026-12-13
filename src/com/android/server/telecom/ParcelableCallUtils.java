@@ -51,6 +51,7 @@ public class ParcelableCallUtils {
     static {
         EXTRA_KEYS_TO_SANITIZE = new ArrayList<>();
         EXTRA_KEYS_TO_SANITIZE.add(android.telecom.Connection.EXTRA_SIP_INVITE);
+        EXTRA_KEYS_TO_SANITIZE.add(android.telecom.Connection.EXTRA_TELEMETRY_ID);
     }
 
     /**
@@ -216,9 +217,7 @@ public class ParcelableCallUtils {
             properties |= android.telecom.Call.Details.PROPERTY_IS_TRANSACTIONAL;
         }
 
-// QTI_BEGIN: 2018-03-26: Telephony: Enable "Respond via SMS" option.
-        if (call.isRespondViaSmsCapable()) {
-// QTI_END: 2018-03-26: Telephony: Enable "Respond via SMS" option.
+        if (call.isRespondViaSmsCapable() ) {
             capabilities |= android.telecom.Call.Details.CAPABILITY_RESPOND_VIA_TEXT;
         }
 
@@ -321,6 +320,7 @@ public class ParcelableCallUtils {
                 .setContactPhotoUri(contactPhotoUri)
                 .setAssociatedUser(call.getAssociatedUser())
                 .setAudioProcessingUseCase(call.getAudioProcessingUseCase())
+                .setTelemetryId(call.getTelemetryId())
                 .createParcelableCall();
     }
 
@@ -585,15 +585,11 @@ public class ParcelableCallUtils {
         android.telecom.Call.Details.CAPABILITY_CAN_PULL_CALL,
 
         Connection.CAPABILITY_SUPPORT_DEFLECT,
-// QTI_BEGIN: 2018-03-07: Telephony: IMS: Conference URI support.
         android.telecom.Call.Details.CAPABILITY_SUPPORT_DEFLECT,
 
         Connection.CAPABILITY_ADD_PARTICIPANT,
-// QTI_END: 2018-03-07: Telephony: IMS: Conference URI support.
-// QTI_BEGIN: 2018-05-21: Telephony: IMS: Propagate RTT capability of the called party to UI
         android.telecom.Call.Details.CAPABILITY_ADD_PARTICIPANT,
 
-// QTI_END: 2018-05-21: Telephony: IMS: Propagate RTT capability of the called party to UI
         Connection.CAPABILITY_TRANSFER,
         android.telecom.Call.Details.CAPABILITY_TRANSFER,
 
@@ -602,6 +598,7 @@ public class ParcelableCallUtils {
 
         Connection.CAPABILITY_REMOTE_PARTY_SUPPORTS_RTT,
         android.telecom.Call.Details.CAPABILITY_REMOTE_PARTY_SUPPORTS_RTT
+
     };
 
     private static int convertConnectionToCallCapabilities(int connectionCapabilities) {
@@ -654,7 +651,10 @@ public class ParcelableCallUtils {
         android.telecom.Call.Details.PROPERTY_CROSS_SIM,
 
         Connection.PROPERTY_REMOTELY_HOSTED,
-        android.telecom.Call.Details.PROPERTY_REMOTELY_HOSTED
+        android.telecom.Call.Details.PROPERTY_REMOTELY_HOSTED,
+
+        Connection.PROPERTY_IS_TETHERED_CALL,
+        android.telecom.Call.Details.PROPERTY_IS_TETHERED_CALL
     };
 
     private static int convertConnectionToCallProperties(int connectionProperties) {
